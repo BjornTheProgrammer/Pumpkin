@@ -7,7 +7,10 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, RwLock as SyncRwLock, atomic::AtomicBool},
+    sync::{
+        Arc, RwLock as SyncRwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     thread::ThreadId,
     time::Duration,
 };
@@ -186,7 +189,14 @@ pub struct PluginManager {
     plugins: SyncRwLock<Vec<LoadedPlugin>>,
     loaders: RwLock<Vec<Arc<dyn PluginLoader>>>,
     pub handlers: Arc<ArcSwap<HandlerMap>>,
-    unloaded_files: RwLock<HashSet<PathBuf>>,
+    /// Plugin files no loader has claimed yet.
+    ///
+    /// These are offered again whenever a loader is registered, since a plugin
+    /// may teach the server a format it did not understand at startup. A file
+    /// leaves the set the moment a loader claims it: what happens after that,
+    /// a failed initialisation or a denied permission, is a plugin outcome and
+    /// is tracked in `plugin_states`, not something a new loader could change.
+    unclaimed_files: RwLock<HashSet<PathBuf>>,
     services: Arc<RwLock<HashMap<String, Arc<dyn Payload>>>>,
     // Plugin state tracking
     plugin_states: RwLock<HashMap<String, PluginState>>,
@@ -205,6 +215,7 @@ pub struct PluginManager {
 /// OS specific issues
 /// - Windows: Plugin cannot be unloaded, it can be only active or not
 struct LoadedPlugin {
+    id: u64,
     metadata: PluginMetadata,
     instance: Option<Arc<dyn Plugin>>,
     loader: Arc<dyn PluginLoader>,
@@ -213,6 +224,8 @@ struct LoadedPlugin {
     context: Arc<Context>,
     path: PathBuf,
 }
+
+static NEXT_PLUGIN_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Error types for plugin management
 #[derive(Error, Debug)]
@@ -225,6 +238,8 @@ pub enum ManagerError {
     IoError(#[from] std::io::Error),
     #[error("Dependency error: {0}")]
     DependencyError(String),
+    #[error("A plugin named {0} is already loaded")]
+    DuplicateName(String),
 }
 
 impl Default for PluginManager {
@@ -243,7 +258,7 @@ impl PluginManager {
             plugins: SyncRwLock::new(Vec::new()),
             loaders: RwLock::new(loaders),
             handlers: Arc::new(ArcSwap::from_pointee(HashMap::new())),
-            unloaded_files: RwLock::new(HashSet::new()),
+            unclaimed_files: RwLock::new(HashSet::new()),
             services: Arc::new(RwLock::new(HashMap::new())),
             plugin_states: RwLock::new(HashMap::new()),
             state_notify: Arc::new(Notify::new()),
@@ -281,7 +296,7 @@ impl PluginManager {
         self.loaders.write().await.push(loader);
 
         // Try to load previously unloaded files with the new loader
-        self.retry_unloaded_files(server).await;
+        self.retry_unclaimed_files(server).await;
     }
 
     /// Start watching the plugins directory for changes
@@ -386,10 +401,10 @@ impl PluginManager {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Retry loading files that couldn't be loaded previously
-    async fn retry_unloaded_files(self: &Arc<Self>, server: &Arc<Server>) {
+    /// Offers every unclaimed file to the loaders again.
+    async fn retry_unclaimed_files(self: &Arc<Self>, server: &Arc<Server>) {
         let files_to_retry: Vec<PathBuf> =
-            { self.unloaded_files.read().await.iter().cloned().collect() };
+            { self.unclaimed_files.read().await.iter().cloned().collect() };
         let mut retry_tasks = Vec::new();
 
         for path in files_to_retry {
@@ -561,11 +576,29 @@ impl PluginManager {
         loader: Arc<dyn PluginLoader>,
         path: PathBuf,
     ) -> Result<tokio::task::JoinHandle<()>, ManagerError> {
-        // Mark plugin as loading
-        self.plugin_states
-            .write()
-            .await
-            .insert(metadata.name.clone(), PluginState::Loading);
+        {
+            let mut states = self.plugin_states.write().await;
+
+            if let Some(PluginState::Loading | PluginState::Loaded) = states.get(&metadata.name) {
+                return Err(ManagerError::DuplicateName(metadata.name));
+            }
+
+            // A plugin whose loader could not unload it stays in the list
+            // inactive with no state entry, so the states alone would let a
+            // second copy of it in.
+            let name_taken = self
+                .plugins
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|p| p.metadata.name == metadata.name);
+
+            if name_taken {
+                return Err(ManagerError::DuplicateName(metadata.name));
+            }
+
+            states.insert(metadata.name.clone(), PluginState::Loading)
+        };
 
         let context = Arc::new(Context::new(
             metadata.clone(),
@@ -575,8 +608,11 @@ impl PluginManager {
             Arc::clone(&LOGGER_IMPL),
         ));
 
+        let plugin_id = NEXT_PLUGIN_ID.fetch_add(1, Ordering::Relaxed);
+
         // Create the plugin structure first
         let plugin = LoadedPlugin {
+            id: plugin_id,
             metadata: metadata.clone(),
             instance: None, // Will be set after successful initialization
             loader: loader.clone(),
@@ -586,14 +622,10 @@ impl PluginManager {
             path,
         };
 
-        let plugin_index = {
-            let mut plugins = self
-                .plugins
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            plugins.push(plugin);
-            plugins.len() - 1
-        };
+        self.plugins
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(plugin);
 
         // Spawn async task for plugin initialization
         let self_ref_clone = Arc::clone(self);
@@ -611,7 +643,7 @@ impl PluginManager {
                             .plugins
                             .write()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if let Some(plugin) = plugins.get_mut(plugin_index) {
+                        if let Some(plugin) = plugins.iter_mut().find(|p| p.id == plugin_id) {
                             plugin.instance = Some(instance);
                             plugin.is_active = true;
                         }
@@ -643,7 +675,7 @@ impl PluginManager {
                             .plugins
                             .write()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if let Some(plugin) = plugins.get_mut(plugin_index) {
+                        if let Some(plugin) = plugins.iter_mut().find(|p| p.id == plugin_id) {
                             plugin.loader_data.take()
                         } else {
                             None
@@ -660,9 +692,7 @@ impl PluginManager {
                             .plugins
                             .write()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if plugin_index < plugins.len() {
-                            plugins.remove(plugin_index);
-                        }
+                        plugins.retain(|p| p.id != plugin_id);
                     };
                     self_ref_clone
                         .plugin_states
@@ -760,7 +790,7 @@ impl PluginManager {
             }
 
             if !loader_found {
-                self.unloaded_files.write().await.insert(path.clone());
+                self.unclaimed_files.write().await.insert(path.clone());
             }
         }
 
@@ -926,6 +956,8 @@ impl PluginManager {
             if loader.can_load(path) {
                 let (instance, metadata, loader_data) = loader.load(path).await?;
 
+                self.unclaimed_files.write().await.remove(path);
+
                 let plugin_override = server.advanced_config.plugins.overrides.get(&metadata.name);
 
                 if plugin_override.is_some_and(|o| !o.enabled) {
@@ -978,7 +1010,10 @@ impl PluginManager {
         }
 
         // No loader could handle this file, track it for future attempts
-        self.unloaded_files.write().await.insert(path.to_path_buf());
+        self.unclaimed_files
+            .write()
+            .await
+            .insert(path.to_path_buf());
 
         Err(ManagerError::PluginNotFound(
             path.to_string_lossy().to_string(),
