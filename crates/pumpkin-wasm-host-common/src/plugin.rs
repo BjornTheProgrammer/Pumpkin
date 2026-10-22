@@ -1,5 +1,6 @@
 use std::{any::Any, sync::Arc};
 use thiserror::Error;
+use wasmtime::component::ResourceAny;
 
 use crate::{concurrent_store::LegacyStore, scheduler::TaskScheduler};
 
@@ -9,7 +10,9 @@ pub enum PluginInitError {
     EngineCreationFailed(wasmtime::Error),
     #[error("Failed to setup linker: {0}")]
     LinkerSetupFailed(wasmtime::Error),
-    #[error("Could not identify the plugin API version (does not export pumpkin:plugin/metadata?)")]
+    #[error(
+        "Could not identify the plugin API version (does not export pumpkin:plugin/plugin-instance?)"
+    )]
     UnknownApiVersion(),
     #[error("Plugin is built against an unsupported version of the API: {0}")]
     UnsupportedApiVersion(String),
@@ -27,9 +30,9 @@ pub enum PluginInitError {
     ComponentCacheWriteFailed(std::io::Error),
     #[error("Failed to instantiate plugin: {0}")]
     InstantiationFailed(wasmtime::Error),
-    #[error("Calling `init_plugin` failed: {0}")]
-    CallInitPluginFailed(wasmtime::Error),
-    #[error("Calling `get_metadata` failed: {0}")]
+    #[error("Calling `main_plugin` failed: {0}")]
+    CallMainPluginFailed(wasmtime::Error),
+    #[error("Calling `metadata` failed: {0}")]
     CallGetMetadataFailed(wasmtime::Error),
     #[error("Failed to get absolute path: {0}")]
     PathResolutionFailed(std::io::Error),
@@ -43,8 +46,13 @@ pub enum PluginInitError {
 /// version, so this has to be known first.
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct ComponentNames {
-    /// The version of the exported `pumpkin:plugin/metadata` interface, such as `0.1.0`.
-    pub metadata_version: Option<String>,
+    /// The version of the exported `pumpkin:plugin/plugin-instance` interface, such as `0.1.0`.
+    ///
+    /// Plugins built before the plugin lifecycle became a resource export
+    /// `pumpkin:plugin/metadata` instead, whose version is used when there is no
+    /// `plugin-instance` export, so they are still matched to an API version and
+    /// then reported as built against a different iteration of it.
+    pub api_version: Option<String>,
     /// The first imported WASI 0.3 interface, if any.
     pub wasi_p3_import: Option<String>,
 }
@@ -76,8 +84,10 @@ pub fn scan_component_names(wasm_bytes: &[u8]) -> Result<ComponentNames, PluginI
             wasmparser::Payload::ComponentExportSection(exports) if depth == 0 => {
                 for export in exports {
                     let name = export.map_err(malformed)?.name.full_name();
-                    if let Some(version) = name.strip_prefix("pumpkin:plugin/metadata@") {
-                        names.metadata_version = Some(version.to_owned());
+                    if let Some(version) = name.strip_prefix("pumpkin:plugin/plugin-instance@") {
+                        names.api_version = Some(version.to_owned());
+                    } else if let Some(version) = name.strip_prefix("pumpkin:plugin/metadata@") {
+                        names.api_version.get_or_insert_with(|| version.to_owned());
                     }
                 }
             }
@@ -104,6 +114,8 @@ pub struct WasmPlugin {
     /// The guest exports of the plugin, as generated for `api_version`.
     pub plugin_instance: Arc<dyn Any + Send + Sync>,
     pub api_version: PluginApiVersion,
+    /// This component's own plugin, the resource `main-plugin` returned.
+    pub root: ResourceAny,
     pub store: LegacyStore,
     pub task_scheduler: Arc<TaskScheduler>,
 }
@@ -159,7 +171,7 @@ mod tests {
             names.wasi_p3_import.as_deref(),
             Some("wasi:random/random@0.3.0")
         );
-        assert_eq!(names.metadata_version, None);
+        assert_eq!(names.api_version, None);
     }
 
     #[test]

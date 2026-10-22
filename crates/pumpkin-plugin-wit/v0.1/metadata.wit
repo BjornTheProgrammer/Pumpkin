@@ -1,4 +1,6 @@
-/// Plugin metadata describing the plugin and its compatibility.
+/// Plugin metadata describing a plugin and its compatibility.
+///
+/// Read from a plugin through `pumpkin:plugin/plugin-instance`.
 interface metadata {
     record plugin-metadata {
         /// Name of the plugin.
@@ -14,6 +16,4 @@ interface metadata {
         /// Permissions requested by the plugin.
         permissions: list<string>,
     }
-
-    get-metadata: func() -> plugin-metadata;
 }

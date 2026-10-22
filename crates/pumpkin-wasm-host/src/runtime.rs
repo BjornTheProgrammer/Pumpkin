@@ -1,7 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::{any::Any, fs, net::SocketAddr, path::Path, sync::Arc};
-use wasmtime::{Cache, CacheConfig, Engine, component::Component, component::Linker};
+use wasmtime::{
+    Cache, CacheConfig, Engine,
+    component::{Component, Linker, ResourceAny},
+};
 use wasmtime_wasi::{FsPerms, WasiCtxBuilder, sockets::SocketAddrUse};
 
 use pumpkin_core::plugin::{Context, PluginMetadata, cache::calculate_hash_for_bytes, permissions};
@@ -140,6 +143,7 @@ impl PluginRuntime {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub async fn init_plugin<P: AsRef<Path>>(
         &self,
         path: P,
@@ -167,7 +171,7 @@ impl PluginRuntime {
         let engine = self.engine(api_version);
         let component = load_component(engine, &wasm_bytes, &self.cache_dir)?;
 
-        let (plugin_instance, store, metadata) = match api_version {
+        let (plugin_instance, root, store, metadata) = match api_version {
             PluginApiVersion::V0_1 => {
                 let instance_pre = self
                     .linker_v0_1
@@ -177,7 +181,7 @@ impl PluginRuntime {
                 let plugin_pre = pumpkin_wasm_host_v0_1::prepare_plugin(&instance_pre)
                     .map_err(PluginInitError::ApiMismatch)?;
 
-                let (plugin, store, metadata) = pumpkin_wasm_host_v0_1::init_plugin(
+                let (plugin, root, store, metadata) = pumpkin_wasm_host_v0_1::init_plugin(
                     engine,
                     plugin_pre,
                     &self.legacy_sync_reentry,
@@ -185,6 +189,7 @@ impl PluginRuntime {
                 .await?;
                 (
                     Arc::new(plugin) as Arc<dyn Any + Send + Sync>,
+                    root,
                     store,
                     metadata,
                 )
@@ -199,7 +204,7 @@ impl PluginRuntime {
                 let plugin_pre = pumpkin_wasm_host_v0_2::prepare_plugin(&instance_pre)
                     .map_err(PluginInitError::ApiMismatch)?;
 
-                let (plugin, store, metadata) = pumpkin_wasm_host_v0_2::init_plugin(
+                let (plugin, root, store, metadata) = pumpkin_wasm_host_v0_2::init_plugin(
                     engine,
                     plugin_pre,
                     &self.legacy_sync_reentry,
@@ -207,6 +212,7 @@ impl PluginRuntime {
                 .await?;
                 (
                     Arc::new(plugin) as Arc<dyn Any + Send + Sync>,
+                    root,
                     store,
                     metadata,
                 )
@@ -229,6 +235,7 @@ impl PluginRuntime {
         let wasm_plugin = Arc::new(WasmPlugin {
             plugin_instance,
             api_version,
+            root,
             store,
             task_scheduler: Arc::clone(&self.task_scheduler),
         });
@@ -270,7 +277,7 @@ where
 /// Reads the plugin's API version from its bytes, before choosing the engine to compile it on.
 fn plugin_api_version(wasm_bytes: &[u8]) -> Result<PluginApiVersion, PluginInitError> {
     let names = scan_component_names(wasm_bytes)?;
-    let Some(version) = names.metadata_version else {
+    let Some(version) = names.api_version else {
         return Err(PluginInitError::UnknownApiVersion());
     };
     // `starts_with` to ignore "minor" version differences
@@ -482,6 +489,7 @@ pub async fn on_load(
 
     let plugin_instance = wasm_plugin.plugin_instance.clone();
     let api_version = wasm_plugin.api_version;
+    let root = wasm_plugin.root;
     wasm_plugin
         .store
         .call_guest(move |mut guest| {
@@ -508,7 +516,13 @@ pub async fn on_load(
                         let context_res = guest.with(|mut store| store.data_mut().add(context))?;
 
                         guest
-                            .call(plugin.func_on_load(), (context_res,))
+                            .call(
+                                plugin
+                                    .pumpkin_plugin_plugin_instance()
+                                    .plugin()
+                                    .func_on_load(),
+                                (root, context_res),
+                            )
                             .await
                             .map(|(result,)| result)
                     }
@@ -519,7 +533,13 @@ pub async fn on_load(
                         let context_res = guest.with(|mut store| store.data_mut().add(context))?;
 
                         guest
-                            .call(plugin.func_on_load(), (context_res,))
+                            .call(
+                                plugin
+                                    .pumpkin_plugin_plugin_instance()
+                                    .plugin()
+                                    .func_on_load(),
+                                (root, context_res),
+                            )
                             .await
                             .map(|(result,)| result)
                     }
@@ -546,6 +566,7 @@ pub async fn on_unload(
 
     let plugin_instance = wasm_plugin.plugin_instance.clone();
     let api_version = wasm_plugin.api_version;
+    let root = wasm_plugin.root;
     wasm_plugin
         .store
         .shutdown(move |mut guest| {
@@ -561,7 +582,13 @@ pub async fn on_unload(
                         })?;
 
                         let result = guest
-                            .call(plugin.func_on_unload(), (context_res,))
+                            .call(
+                                plugin
+                                    .pumpkin_plugin_plugin_instance()
+                                    .plugin()
+                                    .func_on_unload(),
+                                (root, context_res),
+                            )
                             .await
                             .map(|(result,)| result);
 
@@ -584,7 +611,13 @@ pub async fn on_unload(
                         })?;
 
                         let result = guest
-                            .call(plugin.func_on_unload(), (context_res,))
+                            .call(
+                                plugin
+                                    .pumpkin_plugin_plugin_instance()
+                                    .plugin()
+                                    .func_on_unload(),
+                                (root, context_res),
+                            )
                             .await
                             .map(|(result,)| result);
 
@@ -609,18 +642,23 @@ pub async fn handle_ipc_message(
     sender: &str,
     message: &[u8],
 ) -> Result<Result<Vec<u8>, String>, wasmtime::Error> {
+    let root = wasm_plugin.root;
     let sender = sender.to_owned();
     let message = message.to_owned();
     let function = match wasm_plugin.api_version {
         PluginApiVersion::V0_1 => {
             *guest_exports::<pumpkin_wasm_host_v0_1::Plugin>(&wasm_plugin.plugin_instance)?
-                .func_handle_ipc_message()
+                .pumpkin_plugin_plugin_instance()
+                .plugin()
+                .func_on_ipc_message()
                 .func()
         }
         #[cfg(feature = "v0_2")]
         PluginApiVersion::V0_2 => {
             *guest_exports::<pumpkin_wasm_host_v0_2::Plugin>(&wasm_plugin.plugin_instance)?
-                .func_handle_ipc_message()
+                .pumpkin_plugin_plugin_instance()
+                .plugin()
+                .func_on_ipc_message()
                 .func()
         }
         #[cfg(not(feature = "v0_2"))]
@@ -632,9 +670,9 @@ pub async fn handle_ipc_message(
         .call_guest(move |mut context| {
             Box::pin(async move {
                 context
-                    .call_func::<(String, Vec<u8>), (Result<Vec<u8>, String>,)>(
+                    .call_func::<(ResourceAny, String, Vec<u8>), (Result<Vec<u8>, String>,)>(
                         function,
-                        (sender, message),
+                        (root, sender, message),
                     )
                     .await
                     .map(|(result,)| result)
@@ -659,8 +697,17 @@ mod tests {
     const PORT: u16 = 25_565;
 
     /// A component that imports each named instance and, when `metadata` is set, exports
-    /// `pumpkin:plugin/metadata@<metadata>`.
+    /// `pumpkin:plugin/metadata@<metadata>`, as plugins built before `plugin-instance` did.
     fn component(metadata: Option<&str>, imports: &[&str]) -> Vec<u8> {
+        component_exporting(
+            metadata.map(|version| format!("pumpkin:plugin/metadata@{version}")),
+            imports,
+        )
+    }
+
+    /// A component that imports each named instance and, when `export` is set, exports an
+    /// instance under that name.
+    fn component_exporting(export: Option<String>, imports: &[&str]) -> Vec<u8> {
         let mut component = ComponentBuilder::default();
         let mut first = None;
         for name in imports {
@@ -668,17 +715,12 @@ mod tests {
             let index = component.import(*name, ComponentTypeRef::Instance(ty));
             first.get_or_insert(index);
         }
-        if let Some(version) = metadata {
+        if let Some(export) = export {
             let instance = first.unwrap_or_else(|| {
                 let ty = component.type_instance(None, &InstanceType::new());
                 component.import("unused:dep/dep@0.0.1", ComponentTypeRef::Instance(ty))
             });
-            component.export(
-                format!("pumpkin:plugin/metadata@{version}"),
-                ComponentExportKind::Instance,
-                instance,
-                None,
-            );
+            component.export(export, ComponentExportKind::Instance, instance, None);
         }
         component.finish()
     }
@@ -686,6 +728,18 @@ mod tests {
     #[test]
     fn v0_1_plugin_is_identified_by_its_metadata_export() {
         let bytes = component(Some("0.1.0"), &["wasi:random/random@0.2.6"]);
+        assert!(matches!(
+            plugin_api_version(&bytes),
+            Ok(PluginApiVersion::V0_1)
+        ));
+    }
+
+    #[test]
+    fn plugin_is_identified_by_its_plugin_instance_export() {
+        let bytes = component_exporting(
+            Some("pumpkin:plugin/plugin-instance@0.1.0".to_owned()),
+            &["wasi:random/random@0.2.6"],
+        );
         assert!(matches!(
             plugin_api_version(&bytes),
             Ok(PluginApiVersion::V0_1)

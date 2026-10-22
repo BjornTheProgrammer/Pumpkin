@@ -8,7 +8,7 @@ use pumpkin_core::plugin::PluginMetadata;
 use pumpkin_wasm_host_common::{
     concurrent_store::LegacySyncReentry, plugin::PluginInitError, state::PluginHostState,
 };
-use wasmtime::component::{HasSelf, InstancePre, Linker};
+use wasmtime::component::{HasSelf, InstancePre, Linker, ResourceAny};
 use wasmtime::{Engine, Store};
 
 mod bindings;
@@ -348,6 +348,7 @@ mod resource_with {
     }
 }
 
+impl pumpkin::plugin::metadata::Host for PluginHostState {}
 impl pumpkin::plugin::java_packets::Host for PluginHostState {}
 impl pumpkin::plugin::bedrock_packets::Host for PluginHostState {}
 impl pumpkin::plugin::data_components::Host for PluginHostState {}
@@ -378,7 +379,7 @@ pub async fn init_plugin(
     engine: &Engine,
     plugin_pre: PluginPre<PluginHostState>,
     legacy_sync_reentry: &LegacySyncReentry,
-) -> Result<(Plugin, Store<PluginHostState>, PluginMetadata), PluginInitError> {
+) -> Result<(Plugin, ResourceAny, Store<PluginHostState>, PluginMetadata), PluginInitError> {
     let mut store = Store::new(engine, PluginHostState::new());
     store.limiter(|state| &mut state.limits);
     let plugin = legacy_sync_reentry
@@ -386,16 +387,22 @@ pub async fn init_plugin(
         .await
         .map_err(PluginInitError::InstantiationFailed)?;
 
-    legacy_sync_reentry
-        .scope_bootstrap(plugin.call_init_plugin(&mut store))
+    // The component's own plugin is an ordinary `plugin` resource.
+    let root = legacy_sync_reentry
+        .scope_bootstrap(
+            plugin
+                .pumpkin_plugin_plugin_instance()
+                .call_main_plugin(&mut store),
+        )
         .await
-        .map_err(PluginInitError::CallInitPluginFailed)?;
+        .map_err(PluginInitError::CallMainPluginFailed)?;
 
     let metadata = legacy_sync_reentry
         .scope_bootstrap(
             plugin
-                .pumpkin_plugin_metadata()
-                .call_get_metadata(&mut store),
+                .pumpkin_plugin_plugin_instance()
+                .plugin()
+                .call_metadata(&mut store, root),
         )
         .await
         .map_err(PluginInitError::CallGetMetadataFailed)?;
@@ -414,5 +421,5 @@ pub async fn init_plugin(
         .permissions
         .clone_from(&metadata.permissions);
 
-    Ok((plugin, store, metadata))
+    Ok((plugin, root, store, metadata))
 }

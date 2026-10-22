@@ -4,12 +4,10 @@
 package pumpkin:plugin@0.1.0;
 
 world plugin {
-    use context.{context};
     use event.{event};
     use server.{server as server-instance};
     use command.{command-sender, consumed-args, command-error, command-suggestions, suggestion-request};
     use %world.{entity, chunk-buffer, generation-phase};
-    use ipc.{plugin-id, ipc-message};
 
     // --- Host-provided imports ---
 
@@ -80,20 +78,8 @@ world plugin {
 
     // --- Plugin-provided exports ---
 
-    /// Called by the host once to initialize the plugin.
-    /// Internal use only; plugins should use the `register_plugin!` macro.
-    export init-plugin: func();
-
-    /// Called when the plugin is being loaded.
-    /// Use this to register commands, events, and perform initial setup.
-    export on-load: func(context: context) -> result<_, string>;
-
-    /// Called when the plugin is being unloaded.
-    /// Use this to save data and clean up resources.
-    export on-unload: func(context: context) -> result<_, string>;
-
-    /// Provides plugin metadata (name, version, etc.) to the host.
-    export metadata;
+    /// The plugin itself: its metadata and its lifecycle.
+    export plugin-instance;
 
     /// Dispatches an event to the plugin for handling.
     export handle-event: func(event-id: u32, server: server-instance, event: event) -> event;
@@ -106,9 +92,6 @@ world plugin {
 
     /// Dispatches a scheduled task execution to the plugin.
     export handle-task: func(handler-id: u32, server: server-instance);
-
-    /// Processes an incoming message from another plugin if possible, and returns (a possibly empty) response.
-    export handle-ipc-message: func(sender: plugin-id, message: ipc-message) -> result<ipc-message, string>;
 
     export handle-ai-goal-can-start: func(goal-id: u32, server: server-instance, entity: entity) -> bool;
     export handle-ai-goal-should-continue: func(goal-id: u32, server: server-instance, entity: entity) -> bool;

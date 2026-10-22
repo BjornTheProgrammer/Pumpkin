@@ -10,7 +10,7 @@ use pumpkin_core::plugin::PluginMetadata;
 use pumpkin_wasm_host_common::{
     concurrent_store::LegacySyncReentry, plugin::PluginInitError, state::PluginHostState,
 };
-use wasmtime::component::{Accessor, HasSelf, InstancePre, Linker, Resource};
+use wasmtime::component::{Accessor, HasSelf, InstancePre, Linker, Resource, ResourceAny};
 use wasmtime::{Engine, Store};
 
 mod bindings;
@@ -476,6 +476,7 @@ mod resource_with {
     }
 }
 
+impl pumpkin::plugin::metadata::Host for PluginHostState {}
 impl pumpkin::plugin::java_packets::Host for PluginHostState {}
 impl pumpkin::plugin::bedrock_packets::Host for PluginHostState {}
 impl pumpkin::plugin::data_components::Host for PluginHostState {}
@@ -506,7 +507,7 @@ pub async fn init_plugin(
     engine: &Engine,
     plugin_pre: PluginPre<PluginHostState>,
     legacy_sync_reentry: &LegacySyncReentry,
-) -> Result<(Plugin, Store<PluginHostState>, PluginMetadata), PluginInitError> {
+) -> Result<(Plugin, ResourceAny, Store<PluginHostState>, PluginMetadata), PluginInitError> {
     let mut store = Store::new(engine, PluginHostState::new());
     store.limiter(|state| &mut state.limits);
     let plugin = legacy_sync_reentry
@@ -514,20 +515,30 @@ pub async fn init_plugin(
         .await
         .map_err(PluginInitError::InstantiationFailed)?;
 
-    store
+    // The component's own plugin is an ordinary `plugin` resource.
+    let root = store
         .run_concurrent(async |accessor| {
             legacy_sync_reentry
-                .scope_bootstrap(plugin.call_init_plugin(accessor))
+                .scope_bootstrap(
+                    plugin
+                        .pumpkin_plugin_plugin_instance()
+                        .call_main_plugin(accessor),
+                )
                 .await
         })
         .await
-        .map_err(PluginInitError::CallInitPluginFailed)?
-        .map_err(PluginInitError::CallInitPluginFailed)?;
+        .map_err(PluginInitError::CallMainPluginFailed)?
+        .map_err(PluginInitError::CallMainPluginFailed)?;
 
     let metadata = store
         .run_concurrent(async |accessor| {
             legacy_sync_reentry
-                .scope_bootstrap(plugin.pumpkin_plugin_metadata().call_get_metadata(accessor))
+                .scope_bootstrap(
+                    plugin
+                        .pumpkin_plugin_plugin_instance()
+                        .plugin()
+                        .call_metadata(accessor, root),
+                )
                 .await
         })
         .await
@@ -548,5 +559,5 @@ pub async fn init_plugin(
         .permissions
         .clone_from(&metadata.permissions);
 
-    Ok((plugin, store, metadata))
+    Ok((plugin, root, store, metadata))
 }

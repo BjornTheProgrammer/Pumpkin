@@ -1,0 +1,35 @@
+/// What it means to be a plugin: its metadata and its lifecycle, defined once.
+interface plugin-instance {
+    use metadata.{plugin-metadata};
+    use context.{context};
+    use ipc.{plugin-id, ipc-message};
+
+    /// A single plugin.
+    resource plugin {
+        /// Returns a snapshot of this plugin's metadata.
+        ///
+        /// This callback must not call host imports or perform I/O.
+        metadata: func() -> plugin-metadata;
+
+        /// Called when the plugin is being loaded.
+        /// Use this to register commands, events, and perform initial setup.
+        on-load: async func(context: context) -> result<_, string>;
+
+        /// Called when the plugin is being unloaded.
+        /// Use this to save data and clean up resources.
+        on-unload: async func(context: context) -> result<_, string>;
+
+        /// Processes an incoming message from another plugin if possible, and
+        /// returns a (possibly empty) response.
+        on-ipc-message: async func(sender: plugin-id, message: ipc-message) -> result<ipc-message, string>;
+    }
+
+    /// Constructs the component's own plugin. Called once by the host, before
+    /// anything else.
+    ///
+    /// This callback is synchronous and only wires up the plugin; perform setup
+    /// that needs to await host calls in `on-load`.
+    ///
+    /// Internal use only; plugins should use the `register_plugin!` macro.
+    main-plugin: func() -> plugin;
+}

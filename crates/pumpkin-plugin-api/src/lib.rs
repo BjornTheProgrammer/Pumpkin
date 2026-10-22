@@ -73,7 +73,6 @@ use crate::{
     scheduler::TASK_HANDLERS,
     text::TextComponent,
 };
-use std::sync::OnceLock;
 
 /// Block definitions and block type helpers.
 pub mod block;
@@ -153,6 +152,7 @@ pub use events::{EventHandler, FromIntoEvent};
 pub use ext::player::{PlayerCooldownExt, PlayerEnderChestExt};
 pub use game_events_wit::GameEvent;
 pub use inventory::{Inventory, PlayerInventory};
+pub use ipc::{IpcMessage, PluginId};
 pub use item::{IntoItemKey, Item, ItemStackExt};
 pub use mobs::{
     Ageable, AgeableData, Cat, CatData, Creeper, CreeperData, DyeColor, Enderman, EndermanData,
@@ -203,7 +203,6 @@ pub mod logging;
 #[allow(clippy::too_many_arguments, missing_docs)]
 pub mod wit {
     wit_bindgen::generate!({
-        skip: ["init-plugin"],
         path: "../pumpkin-plugin-wit/v0.1",
         world: "plugin",
         chainable_methods: [
@@ -235,11 +234,26 @@ pub struct PluginMetadata {
     pub permissions: Vec<String>,
 }
 
-impl wit::exports::pumpkin::plugin::metadata::Guest for Component {
-    /// Returns the plugin metadata to the host.
-    fn get_metadata() -> wit::exports::pumpkin::plugin::metadata::PluginMetadata {
-        let metadata = plugin().metadata();
-        wit::exports::pumpkin::plugin::metadata::PluginMetadata {
+/// A plugin as the server sees it.
+///
+/// The lifecycle the server drives a plugin through, implemented once.
+pub struct PluginInstance {
+    plugin: Box<dyn Plugin>,
+}
+
+impl PluginInstance {
+    /// Wraps a plugin so the server can drive it.
+    #[must_use]
+    pub fn new(plugin: Box<dyn Plugin>) -> Self {
+        Self { plugin }
+    }
+}
+
+impl wit::exports::pumpkin::plugin::plugin_instance::GuestPlugin for PluginInstance {
+    /// WIT entry point — delegates to [`Plugin::metadata`].
+    fn metadata(&self) -> wit::pumpkin::plugin::metadata::PluginMetadata {
+        let metadata = self.plugin.metadata();
+        wit::pumpkin::plugin::metadata::PluginMetadata {
             name: metadata.name,
             version: metadata.version,
             authors: metadata.authors,
@@ -248,19 +262,37 @@ impl wit::exports::pumpkin::plugin::metadata::Guest for Component {
             permissions: metadata.permissions,
         }
     }
-}
 
-impl wit::Guest for Component {
     /// WIT entry point — delegates to [`Plugin::on_load`].
-    fn on_load(context: Context) -> Result<(), String> {
-        plugin().on_load(context)
+    fn on_load(&self, context: Context) -> Result<(), String> {
+        self.plugin.on_load(context)
     }
 
     /// WIT entry point — delegates to [`Plugin::on_unload`].
-    fn on_unload(context: Context) -> Result<(), String> {
-        plugin().on_unload(context)
+    fn on_unload(&self, context: Context) -> Result<(), String> {
+        self.plugin.on_unload(context)
     }
 
+    /// WIT entry point — delegates to [`Plugin::handle_ipc_message`].
+    fn on_ipc_message(&self, sender: PluginId, message: IpcMessage) -> Result<IpcMessage, String> {
+        self.plugin.handle_ipc_message(sender, message)
+    }
+}
+
+impl wit::exports::pumpkin::plugin::plugin_instance::Guest for Component {
+    type Plugin = PluginInstance;
+
+    /// WIT entry point — builds this component's own plugin.
+    fn main_plugin() -> wit::exports::pumpkin::plugin::plugin_instance::Plugin {
+        let _ = tracing::subscriber::set_global_default(WitSubscriber::new());
+
+        wit::exports::pumpkin::plugin::plugin_instance::Plugin::new(PluginInstance::new(
+            build_plugin(),
+        ))
+    }
+}
+
+impl wit::Guest for Component {
     /// WIT entry point — dispatches an incoming event to the registered handler for `event_id`.
     ///
     /// Returns the event unchanged if no handler is registered for the given id.
@@ -393,13 +425,6 @@ impl wit::Guest for Component {
         }
     }
 
-    fn handle_ipc_message(
-        sender: wit::PluginId,
-        message: wit::IpcMessage,
-    ) -> Result<wit::IpcMessage, String> {
-        plugin().handle_ipc_message(sender, message)
-    }
-
     fn handle_generate_phase(
         generator_id: u32,
         phase: wit::pumpkin::plugin::world::GenerationPhase,
@@ -468,36 +493,28 @@ pub trait Plugin: Send + Sync {
     /// Called when the plugin receives a message from another plugin.
     fn handle_ipc_message(
         &self,
-        _sender: wit::PluginId,
-        _message: wit::IpcMessage,
-    ) -> Result<wit::IpcMessage, String> {
+        _sender: PluginId,
+        _message: IpcMessage,
+    ) -> Result<IpcMessage, String> {
         Err("This plugin cannot receive messages.".to_string())
     }
 }
 
-#[doc(hidden)]
-pub fn register_plugin(build_plugin: fn() -> Box<dyn Plugin>) {
-    let _ = tracing::subscriber::set_global_default(WitSubscriber::new());
-    assert!(
-        PLUGIN.set(build_plugin()).is_ok(),
-        "register_plugin must only be called once"
-    );
+unsafe extern "Rust" {
+    /// Builds the plugin this component provides.
+    ///
+    /// Defined by [`register_plugin!`] in the plugin's own crate, which is how
+    /// this crate reaches a type it cannot name.
+    #[link_name = "__pumpkin_build_plugin"]
+    fn __pumpkin_build_plugin() -> Box<dyn Plugin>;
 }
 
-/// Returns a reference to the currently loaded plugin instance.
-///
-/// # Panics
-/// If called before [`register_plugin`] has initialized `PLUGIN`.
-fn plugin() -> &'static dyn Plugin {
-    #[allow(clippy::expect_used)]
-    PLUGIN
-        .get()
-        .map(Box::as_ref)
-        .expect("PLUGIN must be initialized with register_plugin before use")
+/// Builds the plugin this component provides.
+fn build_plugin() -> Box<dyn Plugin> {
+    // SAFETY: `register_plugin!` defines this symbol with exactly this
+    // signature, and a component without it does not link.
+    unsafe { __pumpkin_build_plugin() }
 }
-
-/// The singleton plugin instance, initialised by [`register_plugin`].
-static PLUGIN: OnceLock<Box<dyn Plugin>> = OnceLock::new();
 
 /// Registers the provided type as a Pumpkin plugin.
 ///
@@ -511,9 +528,10 @@ static PLUGIN: OnceLock<Box<dyn Plugin>> = OnceLock::new();
 #[macro_export]
 macro_rules! register_plugin {
     ($plugin_type:ty) => {
-        #[unsafe(export_name = "init-plugin")]
-        pub extern "C" fn __init_plugin() {
-            $crate::register_plugin(|| Box::new(<$plugin_type as $crate::Plugin>::new()));
+        #[doc(hidden)]
+        #[unsafe(no_mangle)]
+        pub fn __pumpkin_build_plugin() -> ::std::boxed::Box<dyn $crate::Plugin> {
+            ::std::boxed::Box::new(<$plugin_type as $crate::Plugin>::new())
         }
     };
 }
