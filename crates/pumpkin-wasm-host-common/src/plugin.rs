@@ -1,8 +1,9 @@
-use std::{any::Any, sync::Arc};
+use std::{any::Any, future::Future, pin::Pin, sync::Arc};
 use thiserror::Error;
 use wasmtime::component::ResourceAny;
 
 use crate::{concurrent_store::LegacyStore, scheduler::TaskScheduler};
+use pumpkin_core::plugin::Context;
 
 #[derive(Error, Debug)]
 pub enum PluginInitError {
@@ -110,6 +111,10 @@ pub enum PluginApiVersion {
     V0_2,
 }
 
+/// Registers the plugin loaders a plugin has queued, see [`WasmPlugin::register_pending_loaders`].
+pub type RegisterPendingLoaders =
+    fn(Arc<WasmPlugin>, Arc<Context>) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+
 pub struct WasmPlugin {
     /// The guest exports of the plugin, as generated for `api_version`.
     pub plugin_instance: Arc<dyn Any + Send + Sync>,
@@ -118,6 +123,13 @@ pub struct WasmPlugin {
     pub root: ResourceAny,
     pub store: LegacyStore,
     pub task_scheduler: Arc<TaskScheduler>,
+    /// Registers every plugin loader queued in
+    /// [`PluginHostState::pending_loader_registrations`](crate::state::PluginHostState::pending_loader_registrations).
+    ///
+    /// Provided by the crate that creates the plugin, since registering a loader
+    /// means calling the plugin's `plugin-loader` exports, which this crate
+    /// cannot. Host imports use it to register loaders queued outside `on-load`.
+    pub register_pending_loaders: RegisterPendingLoaders,
 }
 
 impl WasmPlugin {

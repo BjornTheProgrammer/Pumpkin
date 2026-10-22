@@ -108,6 +108,7 @@ impl Command {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, Arc::new(handler));
+        crate::owner::claim(crate::owner::Kind::Command, id);
 
         self.execute_with_handler_id(id)
     }
@@ -126,6 +127,7 @@ impl CommandNode {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, Arc::new(handler));
+        crate::owner::claim(crate::owner::Kind::Command, id);
 
         self.execute_with_handler_id(id)
     }
@@ -142,6 +144,7 @@ impl CommandNode {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, Arc::new(handler));
+        crate::owner::claim(crate::owner::Kind::CommandSuggestion, id);
 
         self.suggest_with_handler_id(id)
     }

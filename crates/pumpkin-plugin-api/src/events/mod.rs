@@ -137,6 +137,7 @@ impl Context {
             .lock()
             .map_err(|e| e.to_string())?
             .insert(id, Arc::new(wrapped));
+        crate::owner::claim(crate::owner::Kind::Event, id);
 
         self.register_event(id, E::EVENT_TYPE, event_priority, blocking);
         Ok(id)

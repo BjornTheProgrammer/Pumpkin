@@ -82,7 +82,16 @@ world plugin {
     // --- Plugin-provided exports ---
 
     /// The plugin itself: its metadata and its lifecycle.
+    ///
+    /// Covers the component's own plugin and every plugin it loads, which are
+    /// the same kind of resource.
     export plugin-instance;
+
+    /// Lets this plugin load other plugins.
+    ///
+    /// The WIT mirror of the host-side `PluginLoader` trait. Plugins that do not
+    /// load other plugins implement it by refusing every file.
+    export plugin-loader;
 
     /// Dispatches an event to the plugin and returns the updated event.
     ///

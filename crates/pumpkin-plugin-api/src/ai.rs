@@ -43,11 +43,17 @@ impl LazyAiGoalHandlers {
         let id = self.next_id;
         self.next_id += 1;
         self.handlers.insert(id, Arc::from(goal));
+        crate::owner::claim(crate::owner::Kind::AiGoal, id);
         id
     }
 
     #[must_use]
     pub fn get(&self, id: u32) -> Option<Arc<dyn AiGoal>> {
         self.handlers.get(&id).map(Arc::clone)
+    }
+
+    /// Forgets the goal registered under `id`.
+    pub fn remove(&mut self, id: u32) {
+        self.handlers.remove(&id);
     }
 }

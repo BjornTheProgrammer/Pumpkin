@@ -1720,6 +1720,40 @@ impl pumpkin::plugin::context::HostContext for PluginHostState {
         Ok(context_res.register_permission(util_permission))
     }
 
+    fn register_plugin_loader(
+        &mut self,
+        context: Resource<WitContext>,
+        loader_id: u32,
+    ) -> wasmtime::Result<Result<(), String>> {
+        // The store is busy for the duration of this call, and registering a
+        // loader makes the plugin manager call straight back into this same
+        // guest to ask whether it can load the files nothing else claimed.
+        // Queue it instead; it is registered once the current guest call has
+        // returned and the store is free.
+        if self.pending_loader_registrations.contains(&loader_id) {
+            return Ok(Err(format!(
+                "Loader {loader_id} is already queued for registration"
+            )));
+        }
+
+        self.pending_loader_registrations.push(loader_id);
+
+        // An `on-load` call registers the queue itself as soon as it returns,
+        // which is what keeps start-up ordering deterministic. Registering from
+        // anywhere else - a command, an event - has nobody waiting to do that,
+        // so hand it to a task. Its guest calls queue behind this one, so it
+        // cannot re-enter the guest.
+        if !self.in_load_call
+            && let Some(plugin) = self.plugin.as_ref().and_then(std::sync::Weak::upgrade)
+        {
+            let context = self.get(&context)?;
+            let register = plugin.register_pending_loaders;
+            context.server.spawn_task(register(plugin, context.clone()));
+        }
+
+        Ok(Ok(()))
+    }
+
     fn get_data_folder(&mut self, _context: Resource<WitContext>) -> wasmtime::Result<String> {
         Ok("data".to_string())
     }

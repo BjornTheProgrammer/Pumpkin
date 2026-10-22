@@ -79,7 +79,17 @@ world plugin {
     // --- Plugin-provided exports ---
 
     /// The plugin itself: its metadata and its lifecycle.
+    ///
+    /// Covers the component's own plugin and every plugin it loads, which are
+    /// the same kind of resource.
     export plugin-instance;
+
+    /// Lets this plugin load other plugins.
+    ///
+    /// The WIT mirror of the host-side `PluginLoader` trait. Plugins that do not
+    /// load other plugins get a no-op implementation from `pumpkin-plugin-api`
+    /// and never need to think about it.
+    export plugin-loader;
 
     /// Dispatches an event to the plugin for handling.
     export handle-event: func(event-id: u32, server: server-instance, event: event) -> event;

@@ -50,6 +50,21 @@ interface context {
         /// Registers a permission node with the server.
         register-permission: func(permission: permission) -> result<_, string>;
 
+        /// Registers a plugin loader implemented by this plugin, letting it load
+        /// plugin formats the server does not recognise itself.
+        ///
+        /// Mirrors the host-side `Context::register_plugin_loader`. `loader-id`
+        /// is chosen by the plugin and passed back to every `plugin-loader`
+        /// export, so one plugin may register several loaders.
+        ///
+        /// Registration is applied once the current call back into the plugin
+        /// returns: the server cannot call into a plugin that is still running.
+        /// Any plugin file the server could not load earlier is then offered to
+        /// the new loader. Registering from `on-load` is the usual case and
+        /// finishes before the server reports the plugin as loaded; registering
+        /// from anywhere else takes effect shortly afterwards.
+        register-plugin-loader: func(loader-id: u32) -> result<_, string>;
+
         /// Returns the path to the plugin's private data folder.
         get-data-folder: func() -> string;
 

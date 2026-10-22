@@ -124,6 +124,7 @@ impl GeneratorManager {
 
         let mut handlers = GENERATOR_HANDLERS.lock().unwrap_or_else(|e| e.into_inner());
         handlers.insert(id, Arc::new(generator));
+        crate::owner::claim(crate::owner::Kind::Generator, id);
         id
     }
 }

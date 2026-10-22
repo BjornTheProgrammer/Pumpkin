@@ -3,12 +3,14 @@
 use std::{any::Any, fs, net::SocketAddr, path::Path, sync::Arc};
 use wasmtime::{
     Cache, CacheConfig, Engine,
-    component::{Component, Linker, ResourceAny},
+    component::{Component, ComponentNamedList, Func, Lift, Linker, Lower, ResourceAny},
 };
 use wasmtime_wasi::{FsPerms, WasiCtxBuilder, sockets::SocketAddrUse};
 
-use pumpkin_core::plugin::{Context, PluginMetadata, cache::calculate_hash_for_bytes, permissions};
-use pumpkin_plugin_runtime::RuntimeSpawner;
+use pumpkin_core::plugin::{
+    Context, PluginMetadata, cache::calculate_hash_for_bytes, loader::LoaderError, permissions,
+};
+use pumpkin_plugin_runtime::{LegacyGuestScope, RuntimeSpawner, StoreFuture};
 use pumpkin_wasm_host_common::{
     concurrent_store::{self, LegacySyncReentry, StoreMode},
     plugin::{PluginApiVersion, PluginInitError, WasmPlugin, scan_component_names},
@@ -238,6 +240,7 @@ impl PluginRuntime {
             root,
             store,
             task_scheduler: Arc::clone(&self.task_scheduler),
+            register_pending_loaders: crate::hosted::register_pending_loaders_boxed,
         });
         let weak_plugin = Arc::downgrade(&wasm_plugin);
         wasm_plugin
@@ -487,65 +490,83 @@ pub async fn on_load(
     let server = context.server.clone();
     let name = metadata.name.clone();
 
+    let prepare = move |state: &mut PluginHostState| {
+        if let Some(mb) = max_memory_mb {
+            let limit_bytes = (mb as usize).saturating_mul(1024 * 1024);
+            state.limits = wasmtime::StoreLimitsBuilder::new()
+                .memory_size(limit_bytes)
+                .build();
+        }
+
+        state.permissions = filtered_permissions;
+        state.wasi_ctx = wasi_ctx;
+        state.wasi_http_hooks.allow_outbound = allow_http_outbound;
+        state.server = Some(server);
+        state.name = Some(name);
+    };
+
+    call_on_load(wasm_plugin, wasm_plugin.root, context, prepare).await
+}
+
+/// Evaluates `$body` once per API version, with `$v` naming that version's host crate.
+macro_rules! with_api_version {
+    ($api_version:expr, $v:ident => $body:expr) => {
+        match $api_version {
+            PluginApiVersion::V0_1 => {
+                use pumpkin_wasm_host_v0_1 as $v;
+                $body
+            }
+            #[cfg(feature = "v0_2")]
+            PluginApiVersion::V0_2 => {
+                use pumpkin_wasm_host_v0_2 as $v;
+                $body
+            }
+            #[cfg(not(feature = "v0_2"))]
+            PluginApiVersion::V0_2 => Err(v0_2_disabled()),
+        }
+    };
+}
+
+/// Calls `on-load` on `resource`, one of the plugins living in `wasm_plugin`.
+///
+/// Takes the resource rather than using the root, so the component's own plugin
+/// and every plugin it loads share one implementation of each lifecycle call.
+/// `prepare` runs against the store first, as part of the same guest call.
+pub async fn call_on_load(
+    wasm_plugin: &WasmPlugin,
+    resource: ResourceAny,
+    context: Arc<Context>,
+    prepare: impl FnOnce(&mut PluginHostState) + Send + 'static,
+) -> Result<Result<(), String>, wasmtime::Error> {
     let plugin_instance = wasm_plugin.plugin_instance.clone();
     let api_version = wasm_plugin.api_version;
-    let root = wasm_plugin.root;
     wasm_plugin
         .store
         .call_guest(move |mut guest| {
             Box::pin(async move {
                 guest.with(|mut store| {
-                    if let Some(mb) = max_memory_mb {
-                        let limit_bytes = (mb as usize).saturating_mul(1024 * 1024);
-                        store.data_mut().limits = wasmtime::StoreLimitsBuilder::new()
-                            .memory_size(limit_bytes)
-                            .build();
-                    }
-
-                    store.data_mut().permissions = filtered_permissions;
-                    store.data_mut().wasi_ctx = wasi_ctx;
-                    store.data_mut().wasi_http_hooks.allow_outbound = allow_http_outbound;
-                    store.data_mut().server = Some(server);
-                    store.data_mut().name = Some(name);
+                    prepare(store.data_mut());
+                    store.data_mut().in_load_call = true;
                 });
 
-                match api_version {
-                    PluginApiVersion::V0_1 => {
-                        let plugin =
-                            guest_exports::<pumpkin_wasm_host_v0_1::Plugin>(&plugin_instance)?;
+                let result = async {
+                    with_api_version!(api_version, v => {
+                        let plugin = guest_exports::<v::Plugin>(&plugin_instance)?;
                         let context_res = guest.with(|mut store| store.data_mut().add(context))?;
 
                         guest
                             .call(
-                                plugin
-                                    .pumpkin_plugin_plugin_instance()
-                                    .plugin()
-                                    .func_on_load(),
-                                (root, context_res),
+                                plugin.pumpkin_plugin_plugin_instance().plugin().func_on_load(),
+                                (resource, context_res),
                             )
                             .await
                             .map(|(result,)| result)
-                    }
-                    #[cfg(feature = "v0_2")]
-                    PluginApiVersion::V0_2 => {
-                        let plugin =
-                            guest_exports::<pumpkin_wasm_host_v0_2::Plugin>(&plugin_instance)?;
-                        let context_res = guest.with(|mut store| store.data_mut().add(context))?;
-
-                        guest
-                            .call(
-                                plugin
-                                    .pumpkin_plugin_plugin_instance()
-                                    .plugin()
-                                    .func_on_load(),
-                                (root, context_res),
-                            )
-                            .await
-                            .map(|(result,)| result)
-                    }
-                    #[cfg(not(feature = "v0_2"))]
-                    PluginApiVersion::V0_2 => Err(v0_2_disabled()),
+                    })
                 }
+                .await;
+
+                guest.with(|mut store| store.data_mut().in_load_call = false);
+                result
             })
         })
         .await
@@ -564,77 +585,64 @@ pub async fn on_unload(
         plugin.task_scheduler.disable_plugin(&plugin);
     }
 
-    let plugin_instance = wasm_plugin.plugin_instance.clone();
-    let api_version = wasm_plugin.api_version;
-    let root = wasm_plugin.root;
     wasm_plugin
         .store
-        .shutdown(move |mut guest| {
-            Box::pin(async move {
-                match api_version {
-                    PluginApiVersion::V0_1 => {
-                        let plugin =
-                            guest_exports::<pumpkin_wasm_host_v0_1::Plugin>(&plugin_instance)?;
-                        let (context_res, context_rep) = guest.with(|mut store| {
-                            let resource = store.data_mut().add(context)?;
-                            let rep = resource.rep();
-                            Ok::<_, wasmtime::Error>((resource, rep))
-                        })?;
+        .shutdown(on_unload_call(wasm_plugin, wasm_plugin.root, context))
+        .await
+}
 
-                        let result = guest
-                            .call(
-                                plugin
-                                    .pumpkin_plugin_plugin_instance()
-                                    .plugin()
-                                    .func_on_unload(),
-                                (root, context_res),
-                            )
-                            .await
-                            .map(|(result,)| result);
+/// Calls `on-unload` on `resource`, a plugin `wasm_plugin` loaded, leaving the
+/// store running for the component's own plugin.
+pub async fn call_on_unload(
+    wasm_plugin: &WasmPlugin,
+    resource: ResourceAny,
+    context: Arc<Context>,
+) -> Result<Result<(), String>, wasmtime::Error> {
+    wasm_plugin
+        .store
+        .call_guest(on_unload_call(wasm_plugin, resource, context))
+        .await
+}
 
-                        guest.with(|mut store| {
-                            let _ = store.data_mut().resource_table.delete::<Arc<Context>>(
-                                wasmtime::component::Resource::new_own(context_rep),
-                            );
-                        });
+/// The guest call that runs `on-unload` on `resource`, cleaning up the context
+/// handle after.
+fn on_unload_call(
+    wasm_plugin: &WasmPlugin,
+    resource: ResourceAny,
+    context: Arc<Context>,
+) -> impl for<'a> FnOnce(LegacyGuestScope<'a, PluginHostState>) -> StoreFuture<'a, Result<(), String>>
++ Send
++ 'static {
+    let plugin_instance = wasm_plugin.plugin_instance.clone();
+    let api_version = wasm_plugin.api_version;
+    move |mut guest| {
+        Box::pin(async move {
+            with_api_version!(api_version, v => {
+                let plugin = guest_exports::<v::Plugin>(&plugin_instance)?;
+                let (context_res, context_rep) = guest.with(|mut store| {
+                    let resource = store.data_mut().add(context)?;
+                    let rep = resource.rep();
+                    Ok::<_, wasmtime::Error>((resource, rep))
+                })?;
 
-                        result
-                    }
-                    #[cfg(feature = "v0_2")]
-                    PluginApiVersion::V0_2 => {
-                        let plugin =
-                            guest_exports::<pumpkin_wasm_host_v0_2::Plugin>(&plugin_instance)?;
-                        let (context_res, context_rep) = guest.with(|mut store| {
-                            let resource = store.data_mut().add(context)?;
-                            let rep = resource.rep();
-                            Ok::<_, wasmtime::Error>((resource, rep))
-                        })?;
+                let result = guest
+                    .call(
+                        plugin.pumpkin_plugin_plugin_instance().plugin().func_on_unload(),
+                        (resource, context_res),
+                    )
+                    .await
+                    .map(|(result,)| result);
 
-                        let result = guest
-                            .call(
-                                plugin
-                                    .pumpkin_plugin_plugin_instance()
-                                    .plugin()
-                                    .func_on_unload(),
-                                (root, context_res),
-                            )
-                            .await
-                            .map(|(result,)| result);
+                guest.with(|mut store| {
+                    let _ = store.data_mut().resource_table.delete::<Arc<Context>>(
+                        wasmtime::component::Resource::new_own(context_rep),
+                    );
+                });
 
-                        guest.with(|mut store| {
-                            let _ = store.data_mut().resource_table.delete::<Arc<Context>>(
-                                wasmtime::component::Resource::new_own(context_rep),
-                            );
-                        });
-
-                        result
-                    }
-                    #[cfg(not(feature = "v0_2"))]
-                    PluginApiVersion::V0_2 => Err(v0_2_disabled()),
-                }
+                result
             })
         })
-        .await
+    }
 }
 
 pub async fn handle_ipc_message(
@@ -642,41 +650,151 @@ pub async fn handle_ipc_message(
     sender: &str,
     message: &[u8],
 ) -> Result<Result<Vec<u8>, String>, wasmtime::Error> {
-    let root = wasm_plugin.root;
-    let sender = sender.to_owned();
-    let message = message.to_owned();
-    let function = match wasm_plugin.api_version {
-        PluginApiVersion::V0_1 => {
-            *guest_exports::<pumpkin_wasm_host_v0_1::Plugin>(&wasm_plugin.plugin_instance)?
-                .pumpkin_plugin_plugin_instance()
-                .plugin()
-                .func_on_ipc_message()
-                .func()
-        }
-        #[cfg(feature = "v0_2")]
-        PluginApiVersion::V0_2 => {
-            *guest_exports::<pumpkin_wasm_host_v0_2::Plugin>(&wasm_plugin.plugin_instance)?
-                .pumpkin_plugin_plugin_instance()
-                .plugin()
-                .func_on_ipc_message()
-                .func()
-        }
-        #[cfg(not(feature = "v0_2"))]
-        PluginApiVersion::V0_2 => return Err(v0_2_disabled()),
-    };
+    call_on_ipc_message(wasm_plugin, wasm_plugin.root, sender, message).await
+}
 
+/// Calls `on-ipc-message` on `resource`, one of the plugins living in `wasm_plugin`.
+pub async fn call_on_ipc_message(
+    wasm_plugin: &WasmPlugin,
+    resource: ResourceAny,
+    sender: &str,
+    message: &[u8],
+) -> Result<Result<Vec<u8>, String>, wasmtime::Error> {
+    let function = with_api_version!(wasm_plugin.api_version, v => {
+        Ok::<_, wasmtime::Error>(*guest_exports::<v::Plugin>(&wasm_plugin.plugin_instance)?
+            .pumpkin_plugin_plugin_instance()
+            .plugin()
+            .func_on_ipc_message()
+            .func())
+    })?;
+
+    call_export::<_, (Result<Vec<u8>, String>,)>(
+        wasm_plugin,
+        function,
+        (resource, sender.to_owned(), message.to_owned()),
+    )
+    .await
+    .map(|(result,)| result)
+}
+
+/// Reads the metadata of `resource`, one of the plugins living in `wasm_plugin`.
+pub async fn call_metadata(
+    wasm_plugin: &WasmPlugin,
+    resource: ResourceAny,
+) -> Result<PluginMetadata, wasmtime::Error> {
+    with_api_version!(wasm_plugin.api_version, v => {
+        let function = *guest_exports::<v::Plugin>(&wasm_plugin.plugin_instance)?
+            .pumpkin_plugin_plugin_instance()
+            .plugin()
+            .func_metadata()
+            .func();
+
+        call_export::<_, (v::pumpkin::plugin::metadata::PluginMetadata,)>(
+            wasm_plugin,
+            function,
+            (resource,),
+        )
+        .await
+        .map(|(metadata,)| PluginMetadata::from(metadata))
+    })
+}
+
+/// Mirror of `PluginLoader::can_load`, answered by loader `loader_id` of `wasm_plugin`.
+pub async fn loader_can_load(
+    wasm_plugin: &WasmPlugin,
+    loader_id: u32,
+    path: String,
+) -> Result<bool, wasmtime::Error> {
+    let function = with_api_version!(wasm_plugin.api_version, v => {
+        Ok::<_, wasmtime::Error>(*guest_exports::<v::Plugin>(&wasm_plugin.plugin_instance)?
+            .pumpkin_plugin_plugin_loader()
+            .func_can_load()
+            .func())
+    })?;
+
+    call_export::<_, (bool,)>(wasm_plugin, function, (loader_id, path))
+        .await
+        .map(|(can_load,)| can_load)
+}
+
+/// Mirror of `PluginLoader::load`, performed by loader `loader_id` of `wasm_plugin`.
+///
+/// Returns the resource of the new plugin, which lives in `wasm_plugin` too.
+pub async fn loader_load(
+    wasm_plugin: &WasmPlugin,
+    loader_id: u32,
+    path: String,
+) -> Result<Result<ResourceAny, LoaderError>, wasmtime::Error> {
+    with_api_version!(wasm_plugin.api_version, v => {
+        let function = *guest_exports::<v::Plugin>(&wasm_plugin.plugin_instance)?
+            .pumpkin_plugin_plugin_loader()
+            .func_load()
+            .func();
+
+        call_export::<
+            _,
+            (Result<ResourceAny, v::exports::pumpkin::plugin::plugin_loader::LoaderError>,),
+        >(wasm_plugin, function, (loader_id, path))
+        .await
+        .map(|(result,)| result.map_err(LoaderError::from))
+    })
+}
+
+/// Mirror of `PluginLoader::can_unload`, answered by loader `loader_id` of `wasm_plugin`.
+pub async fn loader_can_unload(
+    wasm_plugin: &WasmPlugin,
+    loader_id: u32,
+) -> Result<bool, wasmtime::Error> {
+    let function = with_api_version!(wasm_plugin.api_version, v => {
+        Ok::<_, wasmtime::Error>(*guest_exports::<v::Plugin>(&wasm_plugin.plugin_instance)?
+            .pumpkin_plugin_plugin_loader()
+            .func_can_unload()
+            .func())
+    })?;
+
+    call_export::<_, (bool,)>(wasm_plugin, function, (loader_id,))
+        .await
+        .map(|(can_unload,)| can_unload)
+}
+
+/// Mirror of `PluginLoader::unload`, performed by loader `loader_id` of `wasm_plugin`.
+///
+/// Hands `resource` back to the guest, which takes ownership of it.
+pub async fn loader_unload(
+    wasm_plugin: &WasmPlugin,
+    loader_id: u32,
+    resource: ResourceAny,
+) -> Result<Result<(), LoaderError>, wasmtime::Error> {
+    with_api_version!(wasm_plugin.api_version, v => {
+        let function = *guest_exports::<v::Plugin>(&wasm_plugin.plugin_instance)?
+            .pumpkin_plugin_plugin_loader()
+            .func_unload()
+            .func();
+
+        call_export::<_, (Result<(), v::exports::pumpkin::plugin::plugin_loader::LoaderError>,)>(
+            wasm_plugin,
+            function,
+            (loader_id, resource),
+        )
+        .await
+        .map(|(result,)| result.map_err(LoaderError::from))
+    })
+}
+
+/// Calls the guest export `function` with owned `params`.
+async fn call_export<Params, Return>(
+    wasm_plugin: &WasmPlugin,
+    function: Func,
+    params: Params,
+) -> Result<Return, wasmtime::Error>
+where
+    Params: ComponentNamedList + Lower + Send + 'static,
+    Return: ComponentNamedList + Lift + Send + 'static,
+{
     wasm_plugin
         .store
-        .call_guest(move |mut context| {
-            Box::pin(async move {
-                context
-                    .call_func::<(ResourceAny, String, Vec<u8>), (Result<Vec<u8>, String>,)>(
-                        function,
-                        (root, sender, message),
-                    )
-                    .await
-                    .map(|(result,)| result)
-            })
+        .call_guest(move |mut guest| {
+            Box::pin(async move { guest.call_func::<Params, Return>(function, params).await })
         })
         .await
 }

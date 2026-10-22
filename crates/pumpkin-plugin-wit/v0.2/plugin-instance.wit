@@ -1,4 +1,8 @@
-/// What it means to be a plugin: its metadata and its lifecycle, defined once.
+/// What it means to be a plugin.
+///
+/// A component's own plugin and every plugin it loads through a
+/// `pumpkin:plugin/plugin-loader` are the same kind of thing, so the lifecycle
+/// is defined once, here, and both use it.
 interface plugin-instance {
     use metadata.{plugin-metadata};
     use context.{context};

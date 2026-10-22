@@ -46,7 +46,7 @@ pub mod text;
 pub mod uuid;
 pub mod world;
 
-pub use crate::bindings::{Plugin, pumpkin};
+pub use crate::bindings::{Plugin, exports, pumpkin};
 
 mod resource_with {
     use super::pumpkin::plugin;
@@ -348,6 +348,42 @@ mod resource_with {
     }
 }
 
+impl From<exports::pumpkin::plugin::plugin_loader::LoaderError>
+    for pumpkin_core::plugin::loader::LoaderError
+{
+    /// Translates a loader error raised inside a plugin into the host's own.
+    fn from(error: exports::pumpkin::plugin::plugin_loader::LoaderError) -> Self {
+        use exports::pumpkin::plugin::plugin_loader::LoaderError as Wit;
+
+        match error {
+            Wit::LibraryLoad(message) => Self::LibraryLoad(message),
+            Wit::MetadataMissing => Self::MetadataMissing,
+            Wit::EntrypointMissing => Self::EntrypointMissing,
+            Wit::InitializationFailed(message) => Self::InitializationFailed(message),
+            Wit::RuntimeError(message) => Self::RuntimeError(message),
+            Wit::InvalidLoaderData => Self::InvalidLoaderData,
+            Wit::ApiVersionMissing => Self::ApiVersionMissing,
+            Wit::ApiVersionMismatch(mismatch) => Self::ApiVersionMismatch {
+                plugin_version: mismatch.plugin_version,
+                server_version: mismatch.server_version,
+            },
+        }
+    }
+}
+
+impl From<pumpkin::plugin::metadata::PluginMetadata> for PluginMetadata {
+    fn from(metadata: pumpkin::plugin::metadata::PluginMetadata) -> Self {
+        Self {
+            name: metadata.name,
+            version: metadata.version,
+            authors: metadata.authors,
+            description: metadata.description,
+            dependencies: metadata.dependencies,
+            permissions: metadata.permissions,
+        }
+    }
+}
+
 impl pumpkin::plugin::metadata::Host for PluginHostState {}
 impl pumpkin::plugin::java_packets::Host for PluginHostState {}
 impl pumpkin::plugin::bedrock_packets::Host for PluginHostState {}
@@ -407,14 +443,7 @@ pub async fn init_plugin(
         .await
         .map_err(PluginInitError::CallGetMetadataFailed)?;
 
-    let metadata = PluginMetadata {
-        name: metadata.name,
-        version: metadata.version,
-        authors: metadata.authors,
-        description: metadata.description,
-        dependencies: metadata.dependencies,
-        permissions: metadata.permissions,
-    };
+    let metadata = PluginMetadata::from(metadata);
 
     store
         .data_mut()

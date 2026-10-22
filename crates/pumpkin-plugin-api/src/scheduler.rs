@@ -52,6 +52,21 @@ impl LazyTaskHandlers {
     pub fn get(&self, id: u32) -> Option<TaskHandler> {
         self.handlers.get(&id).map(|task| Arc::clone(&task.handler))
     }
+
+    /// Forgets the handler registered under `id`.
+    pub fn remove(&mut self, id: u32) {
+        self.handlers.remove(&id);
+    }
+}
+
+/// Registers `handler` and attributes it to the plugin being called into.
+fn register_task(handler: TaskHandler) -> u32 {
+    let handler_id = TASK_HANDLERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .register(handler);
+    crate::owner::claim(crate::owner::Kind::Task, handler_id);
+    handler_id
 }
 
 /// Extension trait to provide ergonomic task scheduling on `Context` and `Server`.
@@ -116,10 +131,7 @@ pub fn schedule_delayed_task<F>(delay_ticks: u64, handler: F) -> u32
 where
     F: Fn(Server) + Send + Sync + 'static,
 {
-    let handler_id = TASK_HANDLERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .register(Arc::new(handler));
+    let handler_id = register_task(Arc::new(handler));
     scheduler::schedule_delayed_task(handler_id, delay_ticks)
 }
 
@@ -129,10 +141,7 @@ pub fn schedule_repeating_task<F>(delay_ticks: u64, period_ticks: u64, handler: 
 where
     F: Fn(Server) + Send + Sync + 'static,
 {
-    let handler_id = TASK_HANDLERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .register(Arc::new(handler));
+    let handler_id = register_task(Arc::new(handler));
     scheduler::schedule_repeating_task(handler_id, delay_ticks, period_ticks)
 }
 

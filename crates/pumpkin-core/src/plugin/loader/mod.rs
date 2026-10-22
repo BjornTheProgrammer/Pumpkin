@@ -1,5 +1,5 @@
 use crate::{
-    plugin::{PluginMetadata, api::Plugin},
+    plugin::{BoxFuture, PluginMetadata, api::Plugin},
     server::Server,
 };
 use std::{any::Any, path::Path, pin::Pin, sync::Arc};
@@ -27,12 +27,15 @@ pub trait PluginLoader: Send + Sync {
     fn load<'a>(&'a self, path: &'a Path) -> PluginLoadFuture<'a>;
 
     /// Check if this loader can handle the given file
-    fn can_load(&self, path: &Path) -> bool;
+    ///
+    /// Asynchronous because a loader may itself live inside a plugin, and
+    /// answering then means calling back into that plugin.
+    fn can_load<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, bool>;
 
     fn unload(&self, data: Box<dyn Any + Send + Sync>) -> PluginUnloadFuture<'_>;
 
     /// Checks if the plugin can be safely unloaded.
-    fn can_unload(&self) -> bool;
+    fn can_unload(&self) -> BoxFuture<'_, bool>;
 
     /// Whether the plugin file at `path` carries a valid signature. Loaders without signing accept every file.
     fn is_signed(&self, _path: &Path) -> bool {
@@ -41,6 +44,14 @@ pub trait PluginLoader: Send + Sync {
 
     /// Called once per server tick for loaders that run work of their own, like scheduled plugin tasks.
     fn on_tick(&self, _server: &Arc<Server>) {}
+
+    /// The plugin this loader belongs to, if a plugin registered it.
+    ///
+    /// Plugins loaded through it become children of that plugin: they are
+    /// clamped to its permissions and unloaded along with it.
+    fn owner(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Unified loader error type

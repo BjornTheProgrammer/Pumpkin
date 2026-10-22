@@ -6,7 +6,7 @@ use std::{
 use libloading::Library;
 
 use crate::plugin::{
-    PLUGIN_API_VERSION,
+    BoxFuture, PLUGIN_API_VERSION,
     loader::{PluginLoadFuture, PluginUnloadFuture},
 };
 
@@ -66,16 +66,18 @@ impl PluginLoader for NativePluginLoader {
         })
     }
 
-    fn can_load(&self, path: &Path) -> bool {
-        let ext = path.extension().unwrap_or_default();
+    fn can_load<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let ext = path.extension().unwrap_or_default();
 
-        if cfg!(target_os = "windows") {
-            ext.eq_ignore_ascii_case("dll")
-        } else if cfg!(target_os = "macos") {
-            ext.eq_ignore_ascii_case("dylib")
-        } else {
-            ext.eq_ignore_ascii_case("so")
-        }
+            if cfg!(target_os = "windows") {
+                ext.eq_ignore_ascii_case("dll")
+            } else if cfg!(target_os = "macos") {
+                ext.eq_ignore_ascii_case("dylib")
+            } else {
+                ext.eq_ignore_ascii_case("so")
+            }
+        })
     }
 
     fn unload(&self, data: Box<dyn Any + Send + Sync>) -> PluginUnloadFuture<'_> {
@@ -89,7 +91,7 @@ impl PluginLoader for NativePluginLoader {
     }
 
     /// Windows specific issue: Windows locks DLLs, so we must indicate they cannot be unloaded.
-    fn can_unload(&self) -> bool {
-        !cfg!(target_os = "windows")
+    fn can_unload(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async { !cfg!(target_os = "windows") })
     }
 }

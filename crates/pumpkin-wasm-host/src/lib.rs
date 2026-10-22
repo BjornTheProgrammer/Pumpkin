@@ -17,10 +17,11 @@ use runtime::PluginRuntime;
 use tracing::warn;
 
 use pumpkin_core::plugin::{
-    Context, Plugin, PluginFuture,
+    BoxFuture, Context, Plugin, PluginFuture,
     loader::{LoaderError, PluginLoadFuture, PluginLoader, PluginUnloadFuture},
 };
 
+mod hosted;
 mod runtime;
 mod scheduler;
 
@@ -30,10 +31,19 @@ struct WasmPluginHandle(Arc<WasmPlugin>);
 impl Plugin for WasmPluginHandle {
     fn on_load(&self, context: Arc<Context>) -> PluginFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            runtime::on_load(&self.0, context)
+            let result = runtime::on_load(&self.0, context.clone())
                 .await
                 .map_err(|err| err.to_string())
-                .flatten()
+                .flatten();
+
+            // Only once `on_load` has returned is the store free again, so this
+            // is the first point at which the host may call back into the
+            // plugin to ask its loaders about unclaimed files.
+            if result.is_ok() {
+                hosted::register_pending_loaders(Arc::clone(&self.0), context).await;
+            }
+
+            result
         })
     }
 
@@ -110,18 +120,20 @@ impl PluginLoader for WasmPluginLoader {
         })
     }
 
-    fn can_load(&self, path: &Path) -> bool {
-        let ext = path.extension().unwrap_or_default();
+    fn can_load<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let ext = path.extension().unwrap_or_default();
 
-        ext.eq_ignore_ascii_case("wasm")
+            ext.eq_ignore_ascii_case("wasm")
+        })
     }
 
     fn unload(&self, _data: Box<dyn Any + Send + Sync>) -> PluginUnloadFuture<'_> {
         Box::pin(async { Ok(()) })
     }
 
-    fn can_unload(&self) -> bool {
-        true
+    fn can_unload(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async { true })
     }
 
     fn is_signed(&self, path: &Path) -> bool {

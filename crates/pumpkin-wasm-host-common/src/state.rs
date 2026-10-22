@@ -133,6 +133,19 @@ pub struct PluginHostState {
     pub server: Option<Arc<Server>>,
     pub permissions: Vec<String>,
     pub name: Option<String>,
+    /// Whether the guest is currently inside an `on-load` call.
+    ///
+    /// Those calls drain [`Self::pending_loader_registrations`] themselves the
+    /// moment they return. A registration made from anywhere else has nobody
+    /// waiting to do that and has to arrange its own drain.
+    pub in_load_call: bool,
+    /// Loader ids this plugin asked the host to register, drained once the
+    /// current call into the plugin returns.
+    ///
+    /// Registration cannot happen inline: the store is busy for the duration
+    /// of a guest call, and registering a loader makes the host call straight
+    /// back into that same guest to offer it files.
+    pub pending_loader_registrations: Vec<u32>,
     pub marketplace_metadata: Option<crate::signature::PumpkinMetadata>,
 }
 
@@ -159,6 +172,8 @@ impl PluginHostState {
             server: None,
             permissions: Vec::new(),
             name: None,
+            in_load_call: false,
+            pending_loader_registrations: Vec::new(),
             marketplace_metadata: None,
         }
     }

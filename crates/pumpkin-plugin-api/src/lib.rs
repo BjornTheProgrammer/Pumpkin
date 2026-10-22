@@ -94,8 +94,11 @@ pub(crate) mod generated;
 pub mod inventory;
 /// Typed item definitions and `ItemStack` construction helpers.
 pub mod item;
+/// Loading other plugins.
+pub mod loader;
 /// Specialized mob entity wrappers and helpers.
 pub mod mobs;
+mod owner;
 /// Constants for plugin permissions.
 ///
 /// Use these in your `PluginMetadata` to request access to specific host features.
@@ -154,6 +157,7 @@ pub use game_events_wit::GameEvent;
 pub use inventory::{Inventory, PlayerInventory};
 pub use ipc::{IpcMessage, PluginId};
 pub use item::{IntoItemKey, Item, ItemStackExt};
+pub use loader::{PluginLoader, register_plugin_loader};
 pub use mobs::{
     Ageable, AgeableData, Cat, CatData, Creeper, CreeperData, DyeColor, Enderman, EndermanData,
     EntityCastExt, Fox, FoxData, IronGolem, IronGolemData, MobCast, MobData, Sheep, SheepData,
@@ -239,20 +243,40 @@ pub struct PluginMetadata {
 /// The lifecycle the server drives a plugin through, implemented once.
 pub struct PluginInstance {
     plugin: Box<dyn Plugin>,
+    /// What this plugin's registrations are attributed to, so they can be
+    /// dropped with it. See [`owner`].
+    owner: owner::OwnerId,
 }
 
 impl PluginInstance {
     /// Wraps a plugin so the server can drive it.
     #[must_use]
     pub fn new(plugin: Box<dyn Plugin>) -> Self {
-        Self { plugin }
+        Self {
+            plugin,
+            owner: owner::new_owner(),
+        }
+    }
+
+    /// Unwraps the plugin, for a loader taking one of its plugins back.
+    #[must_use]
+    pub fn into_plugin(self) -> Box<dyn Plugin> {
+        self.plugin
+    }
+
+    /// Runs `f` against the plugin, with the plugin marked as the one being
+    /// called into so that anything it registers is attributed to it.
+    fn with<T>(&self, f: impl FnOnce(&dyn Plugin) -> T) -> T {
+        let _entered = owner::enter(self.owner);
+
+        f(&*self.plugin)
     }
 }
 
 impl wit::exports::pumpkin::plugin::plugin_instance::GuestPlugin for PluginInstance {
     /// WIT entry point — delegates to [`Plugin::metadata`].
     fn metadata(&self) -> wit::pumpkin::plugin::metadata::PluginMetadata {
-        let metadata = self.plugin.metadata();
+        let metadata = self.with(|plugin| plugin.metadata());
         wit::pumpkin::plugin::metadata::PluginMetadata {
             name: metadata.name,
             version: metadata.version,
@@ -265,17 +289,23 @@ impl wit::exports::pumpkin::plugin::plugin_instance::GuestPlugin for PluginInsta
 
     /// WIT entry point — delegates to [`Plugin::on_load`].
     fn on_load(&self, context: Context) -> Result<(), String> {
-        self.plugin.on_load(context)
+        self.with(|plugin| plugin.on_load(context))
     }
 
     /// WIT entry point — delegates to [`Plugin::on_unload`].
     fn on_unload(&self, context: Context) -> Result<(), String> {
-        self.plugin.on_unload(context)
+        let result = self.with(|plugin| plugin.on_unload(context));
+
+        // Whatever the plugin registered goes with it, so a plugin loaded into
+        // this component leaves nothing behind when it is unloaded again.
+        owner::purge(self.owner);
+
+        result
     }
 
     /// WIT entry point — delegates to [`Plugin::handle_ipc_message`].
     fn on_ipc_message(&self, sender: PluginId, message: IpcMessage) -> Result<IpcMessage, String> {
-        self.plugin.handle_ipc_message(sender, message)
+        self.with(|plugin| plugin.handle_ipc_message(sender, message))
     }
 }
 
@@ -292,11 +322,43 @@ impl wit::exports::pumpkin::plugin::plugin_instance::Guest for Component {
     }
 }
 
+impl wit::exports::pumpkin::plugin::plugin_loader::Guest for Component {
+    /// WIT entry point — asks the loader `loader_id` whether it handles `path`.
+    fn can_load(loader_id: u32, path: String) -> bool {
+        loader::can_load(loader_id, &path)
+    }
+
+    /// WIT entry point — asks the loader `loader_id` to load `path`.
+    fn load(
+        loader_id: u32,
+        path: String,
+    ) -> Result<
+        wit::exports::pumpkin::plugin::plugin_loader::Plugin,
+        wit::exports::pumpkin::plugin::plugin_loader::LoaderError,
+    > {
+        loader::load(loader_id, &path)
+    }
+
+    /// WIT entry point — asks whether plugins from `loader_id` may be unloaded.
+    fn can_unload(loader_id: u32) -> bool {
+        loader::can_unload(loader_id)
+    }
+
+    /// WIT entry point — hands a plugin back to the loader that produced it.
+    fn unload(
+        loader_id: u32,
+        plugin: wit::exports::pumpkin::plugin::plugin_loader::Plugin,
+    ) -> Result<(), wit::exports::pumpkin::plugin::plugin_loader::LoaderError> {
+        loader::unload(loader_id, plugin)
+    }
+}
+
 impl wit::Guest for Component {
     /// WIT entry point — dispatches an incoming event to the registered handler for `event_id`.
     ///
     /// Returns the event unchanged if no handler is registered for the given id.
     fn handle_event(event_id: u32, server: Server, event: events::Event) -> events::Event {
+        let _owner = owner::enter_for(owner::Kind::Event, event_id);
         let handler = EVENT_HANDLERS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -318,6 +380,7 @@ impl wit::Guest for Component {
         server: Server,
         args: command::ConsumedArgs,
     ) -> Result<i32, command::CommandError> {
+        let _owner = owner::enter_for(owner::Kind::Command, command_id);
         let handler = COMMAND_HANDLERS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -340,6 +403,7 @@ impl wit::Guest for Component {
         server: Server,
         request: command::SuggestionRequest,
     ) -> command::CommandSuggestions {
+        let _owner = owner::enter_for(owner::Kind::CommandSuggestion, handler_id);
         let handler = COMMAND_SUGGESTION_HANDLERS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -358,6 +422,7 @@ impl wit::Guest for Component {
 
     /// WIT entry point — dispatches a scheduled task invocation to the registered handler for `handler_id`.
     fn handle_task(handler_id: u32, server: Server) {
+        let _owner = owner::enter_for(owner::Kind::Task, handler_id);
         let handler = TASK_HANDLERS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -368,6 +433,7 @@ impl wit::Guest for Component {
     }
 
     fn handle_ai_goal_can_start(goal_id: u32, server: Server, entity: entity::Entity) -> bool {
+        let _owner = owner::enter_for(owner::Kind::AiGoal, goal_id);
         let goal = crate::ai::AI_GOAL_HANDLERS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -384,6 +450,7 @@ impl wit::Guest for Component {
         server: Server,
         entity: entity::Entity,
     ) -> bool {
+        let _owner = owner::enter_for(owner::Kind::AiGoal, goal_id);
         let goal = crate::ai::AI_GOAL_HANDLERS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -396,6 +463,7 @@ impl wit::Guest for Component {
     }
 
     fn handle_ai_goal_start(goal_id: u32, server: Server, entity: entity::Entity) {
+        let _owner = owner::enter_for(owner::Kind::AiGoal, goal_id);
         let goal = crate::ai::AI_GOAL_HANDLERS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -406,6 +474,7 @@ impl wit::Guest for Component {
     }
 
     fn handle_ai_goal_tick(goal_id: u32, server: Server, entity: entity::Entity) {
+        let _owner = owner::enter_for(owner::Kind::AiGoal, goal_id);
         let goal = crate::ai::AI_GOAL_HANDLERS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -416,6 +485,7 @@ impl wit::Guest for Component {
     }
 
     fn handle_ai_goal_stop(goal_id: u32, server: Server, entity: entity::Entity) {
+        let _owner = owner::enter_for(owner::Kind::AiGoal, goal_id);
         let goal = crate::ai::AI_GOAL_HANDLERS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -430,6 +500,7 @@ impl wit::Guest for Component {
         phase: wit::pumpkin::plugin::world::GenerationPhase,
         chunk: wit::pumpkin::plugin::world::ChunkBuffer,
     ) {
+        let _owner = owner::enter_for(owner::Kind::Generator, generator_id);
         let generator = crate::worldgen::GENERATOR_HANDLERS
             .lock()
             .unwrap_or_else(|e| e.into_inner())

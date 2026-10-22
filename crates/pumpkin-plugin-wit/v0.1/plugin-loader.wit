@@ -1,0 +1,72 @@
+/// Plugin-provided plugin loaders.
+///
+/// This interface is the WIT mirror of the host-side `PluginLoader` trait. A
+/// plugin that implements it can teach the server to load plugin formats the
+/// server itself does not recognise (Lua, JavaScript, archives, ...), exactly
+/// the way a host-side loader can.
+///
+/// A plugin registers a loader with `context.register-plugin-loader`, passing a
+/// `loader-id` it chooses itself. Every function here receives that id back, so
+/// one plugin may provide several loaders.
+///
+/// A plugin produced by a loader is an ordinary `pumpkin:plugin/plugin-instance`
+/// `plugin`, the same resource the component's own plugin is. The server holds
+/// the handle and drives it like any other plugin; the loading plugin owns
+/// whatever is behind it. The handle doubles as the loader data the host-side
+/// trait passes back to `unload`.
+interface plugin-loader {
+    use plugin-instance.{plugin};
+
+    /// Details of a plugin built against the wrong API version.
+    record api-version-mismatch {
+        /// The API version the plugin was built against.
+        plugin-version: u32,
+        /// The API version this server provides.
+        server-version: u32,
+    }
+
+    /// Mirrors the host-side `LoaderError` enum.
+    variant loader-error {
+        /// The backing file or library could not be opened.
+        library-load(string),
+        /// The file provided no plugin metadata.
+        metadata-missing,
+        /// The file provided no plugin entrypoint.
+        entrypoint-missing,
+        /// The plugin was found but failed to initialise.
+        initialization-failed(string),
+        /// Any other failure raised while loading.
+        runtime-error(string),
+        /// The plugin passed to `unload` did not come from this loader.
+        invalid-loader-data,
+        /// The plugin declared no API version.
+        api-version-missing,
+        /// The plugin was built against an incompatible API version.
+        api-version-mismatch(api-version-mismatch),
+    }
+
+    /// Mirrors `PluginLoader::can_load`: may this loader handle `path`?
+    ///
+    /// `path` is the file as the server sees it, which is generally outside the
+    /// plugin's WASI sandbox. Decide from the path alone; use `load` to read it.
+    can-load: func(loader-id: u32, path: string) -> bool;
+
+    /// Mirrors `PluginLoader::load`: instantiate the plugin stored at `path`.
+    ///
+    /// The server calls the returned plugin's `on-load` afterwards; do setup
+    /// work there, not here.
+    load: func(loader-id: u32, path: string) -> result<plugin, loader-error>;
+
+    /// Mirrors `PluginLoader::can_unload`: may plugins from this loader be
+    /// unloaded at runtime? A loader that returns false keeps its plugins
+    /// resident (but inactive) until the server stops.
+    can-unload: func(loader-id: u32) -> bool;
+
+    /// Mirrors `PluginLoader::unload`: take back a plugin this loader produced
+    /// and release everything held for it.
+    ///
+    /// Takes ownership of the handle, so the server cannot use it afterwards.
+    /// Called after the plugin's `on-unload`, and only when `can-unload`
+    /// returned true.
+    unload: func(loader-id: u32, plugin: plugin) -> result<_, loader-error>;
+}

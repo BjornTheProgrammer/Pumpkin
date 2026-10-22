@@ -223,6 +223,8 @@ struct LoadedPlugin {
     is_active: bool,
     context: Arc<Context>,
     path: PathBuf,
+    /// The plugin whose loader produced this one, if any.
+    parent: Option<String>,
 }
 
 static NEXT_PLUGIN_ID: AtomicU64 = AtomicU64::new(0);
@@ -270,6 +272,7 @@ impl PluginManager {
 
     /// Unload all loaded plugins
     pub async fn unload_all_plugins(&self) -> Result<(), ManagerError> {
+        // Only roots: unloading one cascades to the plugins it loaded.
         let plugin_names: Vec<String> = {
             let plugins = self
                 .plugins
@@ -277,7 +280,7 @@ impl PluginManager {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             plugins
                 .iter()
-                .filter(|p| p.is_active)
+                .filter(|p| p.is_active && p.parent.is_none())
                 .map(|p| p.metadata.name.clone())
                 .collect()
         };
@@ -339,7 +342,9 @@ impl PluginManager {
                 match event.kind {
                     EventKind::Modify(ModifyKind::Data(_)) | EventKind::Create(_) => {
                         for path in event.paths {
-                            if path.extension().is_some_and(|ext| ext == "wasm") {
+                            // Not just `.wasm`: a plugin may have registered a
+                            // loader for a format of its own.
+                            if manager.find_loader(&path).await.is_some() {
                                 debug!("Detected change in plugin: {:?}", path);
                                 // Give it a small delay to ensure file is completely written
                                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -430,6 +435,61 @@ impl PluginManager {
     #[must_use]
     pub async fn get_loaders(&self) -> Vec<Arc<dyn PluginLoader>> {
         self.loaders.read().await.clone()
+    }
+
+    /// The first loader willing to handle `path`, if any.
+    pub async fn find_loader(&self, path: &Path) -> Option<Arc<dyn PluginLoader>> {
+        let loaders = self.loaders.read().await.clone();
+
+        for loader in loaders {
+            if loader.can_load(path).await {
+                return Some(loader);
+            }
+        }
+
+        None
+    }
+
+    /// Drops any permission a plugin requested that its parent does not hold.
+    ///
+    /// A plugin loaded by another plugin runs inside the parent's sandbox, so
+    /// the permissions it was granted are the parent's whatever its metadata
+    /// claims. Trimming the metadata keeps what the server reports, prompts for
+    /// and namespaces in step with what the plugin actually got.
+    fn clamp_to_parent(&self, parent_name: &str, metadata: &mut PluginMetadata) {
+        let parent_permissions = {
+            let plugins = self
+                .plugins
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            plugins
+                .iter()
+                .find(|p| p.metadata.name == parent_name)
+                .map(|p| p.metadata.permissions.clone())
+        };
+
+        let Some(parent_permissions) = parent_permissions else {
+            warn!(
+                "Plugin \"{}\" was loaded by unknown plugin \"{parent_name}\"; dropping all its permissions",
+                metadata.name
+            );
+            metadata.permissions.clear();
+            return;
+        };
+
+        let (granted, denied): (Vec<String>, Vec<String>) = metadata
+            .permissions
+            .drain(..)
+            .partition(|p| parent_permissions.contains(p));
+
+        if !denied.is_empty() {
+            warn!(
+                "Plugin \"{}\" requested permissions its loader \"{parent_name}\" does not hold, ignoring: {denied:?}",
+                metadata.name
+            );
+        }
+
+        metadata.permissions = granted;
     }
 
     /// Helper for topological sort of plugins based on dependencies
@@ -576,6 +636,15 @@ impl PluginManager {
         loader: Arc<dyn PluginLoader>,
         path: PathBuf,
     ) -> Result<tokio::task::JoinHandle<()>, ManagerError> {
+        let parent = loader.owner().map(ToOwned::to_owned);
+        let mut metadata = metadata;
+
+        // A plugin loaded by another plugin runs inside that plugin's sandbox,
+        // so it cannot be granted anything its parent was not granted.
+        if let Some(parent_name) = &parent {
+            self.clamp_to_parent(parent_name, &mut metadata);
+        }
+
         {
             let mut states = self.plugin_states.write().await;
 
@@ -620,6 +689,7 @@ impl PluginManager {
             is_active: false, // Will be set to true after successful initialization
             context: context.clone(),
             path,
+            parent,
         };
 
         self.plugins
@@ -746,7 +816,7 @@ impl PluginManager {
             // Find a loader that can handle this file
             let mut loader_found = false;
             for loader in &loaders {
-                if loader.can_load(&path) {
+                if loader.can_load(&path).await {
                     match loader.load(&path).await {
                         Ok((instance, metadata, loader_data)) => {
                             let plugin_override =
@@ -953,7 +1023,7 @@ impl PluginManager {
 
         let loaders = self.loaders.read().await.clone();
         for loader in &loaders {
-            if loader.can_load(path) {
+            if loader.can_load(path).await {
                 let (instance, metadata, loader_data) = loader.load(path).await?;
 
                 self.unclaimed_files.write().await.remove(path);
@@ -979,12 +1049,23 @@ impl PluginManager {
                     )));
                 }
 
-                let cache_path = Path::new(PLUGIN_DIR).join("permission_cache.json");
-                let mut cache = cache::PermissionCache::load(&cache_path).await;
+                // A plugin loaded by another plugin runs in its parent's
+                // sandbox under permissions the parent was already granted, so
+                // there is nothing new to ask the server owner about.
+                let allowed = if let Some(parent) = loader.owner() {
+                    debug!(
+                        "Plugin \"{}\" is loaded by \"{parent}\"; inheriting its permission decision",
+                        metadata.name
+                    );
+                    true
+                } else {
+                    let cache_path = Path::new(PLUGIN_DIR).join("permission_cache.json");
+                    let mut cache = cache::PermissionCache::load(&cache_path).await;
 
-                let (allowed, _) = self
-                    .check_permissions_cached(path, &metadata, &mut cache, &cache_path, server)
-                    .await;
+                    self.check_permissions_cached(path, &metadata, &mut cache, &cache_path, server)
+                        .await
+                        .0
+                };
 
                 if !allowed {
                     warn!(
@@ -1112,6 +1193,27 @@ impl PluginManager {
 
     /// Unload a plugin by name
     pub async fn unload_plugin(&self, name: &str) -> Result<(), ManagerError> {
+        // Plugins loaded by this one live inside it, so they have to be torn
+        // down while it is still around to be called into.
+        let children: Vec<String> = {
+            let plugins = self
+                .plugins
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            plugins
+                .iter()
+                .filter(|p| p.parent.as_deref() == Some(name))
+                .map(|p| p.metadata.name.clone())
+                .collect()
+        };
+
+        for child in children {
+            // Boxed because a child may itself have loaded plugins.
+            if let Err(err) = Box::pin(self.unload_plugin(&child)).await {
+                error!("Failed to unload plugin {child} hosted by {name}: {err}");
+            }
+        }
+
         let mut plugin = {
             let mut plugins = self
                 .plugins
@@ -1131,7 +1233,7 @@ impl PluginManager {
             instance.on_unload(plugin.context.clone()).await.ok();
         }
 
-        if plugin.loader.can_unload() {
+        if plugin.loader.can_unload().await {
             if let Some(data) = plugin.loader_data {
                 plugin.loader.unload(data).await?;
             }
